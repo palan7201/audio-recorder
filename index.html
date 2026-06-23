@@ -1,0 +1,1283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="theme-color" content="#000000" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black" />
+<meta name="apple-mobile-web-app-title" content="Recorder" />
+<link rel="manifest" href="./manifest.json" />
+<title>Audio Recorder</title>
+<!--
+  ═══════════════════════════════════════════════════════════════════════════════
+  AUDIO RECORDER — Offline-First PWA
+  ═══════════════════════════════════════════════════════════════════════════════
+
+  ARCHITECTURE:
+    This is a single-file, frontend-only web app.
+    No framework. No bundler. No external libraries. No CDN dependencies.
+    Plain HTML + CSS + JS only.
+
+  HOSTING:
+    Deployed to an HTTPS domain. Required only for the very first load.
+    The service worker (sw.js) caches the entire app shell on first visit.
+    After that, the app works completely offline.
+
+  AUDIO PRIVACY:
+    Audio recordings NEVER leave the device.
+    No data is sent to any server. No analytics. No cloud sync. No uploads.
+    Recordings are saved exclusively in the browser's local storage.
+
+  STORAGE:
+    Primary:  OPFS (Origin Private File System) — navigator.storage.getDirectory()
+              Hidden from the user's file manager. Browser-managed quota.
+    Fallback: IndexedDB — same-origin key/value store.
+    Both options keep data on the device only.
+
+  STORAGE RISK (IMPORTANT):
+    Browser storage can be cleared by:
+      - User: Settings → Site Data → Clear
+      - Chrome: Low-storage cleanup heuristics
+      - Incognito/private mode: cleared on window close
+    EXPORT important recordings to device files immediately after recording.
+
+  AUDIO FORMAT:
+    audio/webm;codecs=opus @ 64 kbps
+    ≈ 480 KB/minute ≈ 28 MB/hour
+    Chrome on Android fully supports WebM/Opus via MediaRecorder.
+
+  OFFLINE CAVEAT:
+    Offline mode requires a successful first online load AND service worker install.
+    If the user has never opened the app online, it will not load offline.
+    If site data is cleared, internet is required for the next open.
+
+  DEBUG:
+    Open the Debug panel (top-right button) to inspect all system state.
+    Use Chrome DevTools → Application → Service Workers for SW inspection.
+    Use DevTools → Application → Storage → OPFS for stored file inspection.
+
+  CHROME ONLY:
+    This app is designed and tested for Chrome on Android/tablet only.
+    Safari lacks full MediaRecorder/OPFS support. Firefox is untested.
+  ═══════════════════════════════════════════════════════════════════════════════
+-->
+<style>
+/* ── Reset ── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%; width: 100%;
+  background: #000; color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none; user-select: none;
+  touch-action: manipulation; overflow: hidden;
+}
+
+/* ── Main screen ── */
+#app {
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  height: 100dvh; width: 100%;
+  position: relative; padding: 24px;
+}
+
+#status {
+  position: absolute; top: 56px; left: 0; right: 0;
+  text-align: center; font-size: 12px; letter-spacing: .09em;
+  text-transform: uppercase; color: #555; padding: 0 24px;
+  line-height: 1.5;
+}
+#status.error { color: #e53e3e; }
+#status.ok    { color: #38a169; }
+#status.rec   { color: #e53e3e; }
+
+#timer {
+  font-size: clamp(52px, 13vw, 100px);
+  font-weight: 200; letter-spacing: .04em;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+  color: #1e1e1e; margin-bottom: 48px;
+  min-height: 1.2em; text-align: center;
+  transition: color .3s;
+}
+#timer.active { color: #fff; }
+
+#recBtn {
+  width: clamp(160px, 44vw, 230px);
+  height: clamp(160px, 44vw, 230px);
+  border-radius: 50%; border: none; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  flex-direction: column; gap: 6px;
+  font-size: clamp(14px, 3.8vw, 18px); font-weight: 700;
+  letter-spacing: .08em; text-transform: uppercase;
+  outline: none; -webkit-tap-highlight-color: transparent;
+  transition: transform .1s ease, box-shadow .15s ease;
+  background: #111; color: #fff; border: 2px solid #2a2a2a;
+}
+#recBtn:active:not(:disabled) { transform: scale(.93); }
+#recBtn.recording {
+  background: #c53030; border-color: #c53030;
+  animation: pulse 2s ease-out infinite;
+}
+#recBtn.busy { background: #111; color: #333; border-color: #1a1a1a; cursor: default; }
+#recBtn:disabled { cursor: not-allowed; }
+
+@keyframes pulse {
+  0%   { box-shadow: 0 0 0 0   rgba(197,48,48,.5); }
+  70%  { box-shadow: 0 0 0 24px rgba(197,48,48,0);  }
+  100% { box-shadow: 0 0 0 0   rgba(197,48,48,0);   }
+}
+
+/* ── Top bar ── */
+.topbar-btn {
+  position: absolute; top: 16px;
+  background: none; border: 1px solid #1e1e1e;
+  color: #3a3a3a; font-size: 11px; letter-spacing: .06em;
+  text-transform: uppercase; padding: 7px 11px;
+  border-radius: 4px; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color .15s, color .15s;
+}
+.topbar-btn:hover { border-color: #444; color: #888; }
+#listToggle  { left: 16px; }
+#debugToggle { right: 16px; }
+
+#listCount {
+  display: inline-block; background: #c53030;
+  color: #fff; font-size: 10px; font-weight: 700;
+  border-radius: 8px; padding: 1px 5px; margin-left: 4px;
+  line-height: 1.4; vertical-align: middle;
+}
+#listCount:empty { display: none; }
+
+/* ── Bottom info ── */
+#storageInfo {
+  position: absolute; bottom: 20px;
+  font-size: 11px; letter-spacing: .04em;
+  text-transform: uppercase; color: #222; text-align: center;
+  padding: 0 16px;
+}
+
+/* ── Warning banner ── */
+#warnBanner {
+  position: absolute; top: 88px; left: 16px; right: 16px;
+  background: #1a0a00; border: 1px solid #5a2500;
+  border-radius: 6px; padding: 10px 14px;
+  font-size: 11px; color: #c47a35; line-height: 1.6;
+  display: none; letter-spacing: .02em; text-align: center;
+}
+#warnBanner.show { display: block; }
+
+/* ── Panels ── */
+.panel {
+  position: fixed; inset: 0; background: #080808;
+  overflow-y: auto; padding: 16px; z-index: 100;
+  display: none; flex-direction: column; gap: 12px;
+  -webkit-overflow-scrolling: touch;
+}
+.panel.open { display: flex; }
+
+.panel-header {
+  display: flex; align-items: center;
+  justify-content: space-between; margin-bottom: 4px;
+  position: sticky; top: 0; background: #080808;
+  padding: 8px 0; z-index: 1;
+}
+.panel-header h2 {
+  font-size: 12px; letter-spacing: .1em;
+  text-transform: uppercase; color: #555;
+}
+.panel-close {
+  background: none; border: 1px solid #222;
+  color: #555; font-size: 11px; letter-spacing: .06em;
+  text-transform: uppercase; padding: 6px 12px;
+  border-radius: 4px; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ── Recording list ── */
+.rec-item {
+  background: #0f0f0f; border: 1px solid #1a1a1a;
+  border-radius: 6px; padding: 14px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.rec-item-name {
+  font-size: 11px; color: #888;
+  font-family: 'Courier New', monospace; word-break: break-all;
+  line-height: 1.5;
+}
+.rec-item-meta {
+  font-size: 12px; color: #555; letter-spacing: .02em;
+}
+.rec-item-actions {
+  display: flex; gap: 8px; margin-top: 4px;
+}
+.item-btn {
+  background: #141414; border: 1px solid #222;
+  color: #777; font-size: 11px; letter-spacing: .05em;
+  text-transform: uppercase; padding: 9px 0;
+  border-radius: 4px; cursor: pointer; flex: 1;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color .15s, color .15s;
+}
+.item-btn:hover  { border-color: #444; color: #fff; }
+.item-btn.danger { border-color: #2a1010; color: #6b1f1f; }
+.item-btn.danger:hover { border-color: #c53030; color: #e53e3e; }
+
+.empty-state {
+  text-align: center; color: #2a2a2a;
+  font-size: 13px; padding: 60px 0; letter-spacing: .04em;
+}
+
+/* ── Debug rows ── */
+.dbg-section-head {
+  font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
+  color: #2a2a2a; margin-top: 12px; padding-bottom: 6px;
+  border-bottom: 1px solid #111;
+}
+.dbg-row {
+  display: grid; grid-template-columns: 150px 1fr; gap: 8px;
+  padding: 7px 0; border-bottom: 1px solid #0f0f0f;
+  font-family: 'Courier New', monospace;
+}
+.dbg-k { font-size: 10px; color: #333; text-transform: uppercase; letter-spacing: .04em; padding-top: 2px; }
+.dbg-v { font-size: 12px; color: #666; word-break: break-all; line-height: 1.5; }
+.dbg-v.hi  { color: #e53e3e; }
+.dbg-v.ok  { color: #38a169; }
+.dbg-v.warn { color: #c47a35; }
+
+.dbg-risk-note {
+  background: #0f0900; border: 1px solid #2a1a00;
+  border-radius: 4px; padding: 10px 12px;
+  font-size: 11px; color: #7a5020; line-height: 1.6;
+  margin-top: 8px; font-family: 'Courier New', monospace;
+}
+
+/* ── Install banner ── */
+#installBanner {
+  position: absolute; bottom: 48px;
+  left: 16px; right: 16px;
+  background: #0f0f0f; border: 1px solid #1e1e1e;
+  border-radius: 6px; padding: 12px 16px;
+  display: none; align-items: center; gap: 12px;
+  font-size: 12px; color: #666;
+}
+#installBanner.show { display: flex; }
+#installBanner span { flex: 1; line-height: 1.5; }
+#installBtn {
+  background: none; border: 1px solid #333;
+  color: #aaa; font-size: 11px; letter-spacing: .06em;
+  text-transform: uppercase; padding: 8px 12px;
+  border-radius: 4px; cursor: pointer; white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+}
+#dismissInstall {
+  background: none; border: none; color: #333;
+  font-size: 18px; cursor: pointer; padding: 0 4px; line-height: 1;
+}
+
+/* ── Modal ── */
+#modal {
+  position: fixed; inset: 0; background: rgba(0,0,0,.9);
+  display: none; align-items: center; justify-content: center;
+  z-index: 300; padding: 24px;
+}
+#modal.open { display: flex; }
+.modal-box {
+  background: #111; border: 1px solid #222;
+  border-radius: 8px; padding: 28px 22px; max-width: 340px; width: 100%;
+}
+.modal-box h3 { font-size: 16px; font-weight: 600; margin-bottom: 10px; }
+.modal-box p  { font-size: 13px; color: #666; line-height: 1.6; margin-bottom: 24px; }
+.modal-btns   { display: flex; gap: 12px; }
+.modal-btn    {
+  flex: 1; padding: 13px; border-radius: 6px; border: none;
+  font-size: 13px; font-weight: 600; letter-spacing: .04em;
+  text-transform: uppercase; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.modal-btn.cancel  { background: #1a1a1a; color: #555; border: 1px solid #2a2a2a; }
+.modal-btn.confirm { background: #c53030; color: #fff; }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <div id="status">Initializing…</div>
+
+  <!-- Warning banner: shown when something needs user attention -->
+  <div id="warnBanner"></div>
+
+  <!-- Top bar: Sessions | Debug -->
+  <button id="listToggle" class="topbar-btn" onclick="togglePanel('listPanel')">
+    Sessions <span id="listCount"></span>
+  </button>
+  <button id="debugToggle" class="topbar-btn" onclick="togglePanel('debugPanel')">Debug</button>
+
+  <!-- Main timer display -->
+  <div id="timer">--:--</div>
+
+  <!-- Main Record / Stop button -->
+  <button id="recBtn" disabled onclick="handleRecBtn()">
+    <span id="recLabel">Record</span>
+  </button>
+
+  <!-- PWA install banner (shown by browser beforeinstallprompt event) -->
+  <div id="installBanner">
+    <span>Add to home screen for offline use</span>
+    <button id="installBtn" onclick="triggerInstall()">Install</button>
+    <button id="dismissInstall" onclick="dismissInstallBanner()" aria-label="Dismiss">×</button>
+  </div>
+
+  <!-- Bottom: storage method note -->
+  <div id="storageInfo">Recordings stored locally on this device</div>
+</div>
+
+<!-- ══ Sessions panel ══════════════════════════════════════════════════════════ -->
+<div id="listPanel" class="panel">
+  <div class="panel-header">
+    <h2>Recorded Sessions</h2>
+    <button class="panel-close" onclick="togglePanel('listPanel')">Close</button>
+  </div>
+  <div id="recList"><div class="empty-state">No recordings yet.</div></div>
+</div>
+
+<!-- ══ Debug panel ═════════════════════════════════════════════════════════════ -->
+<div id="debugPanel" class="panel">
+  <div class="panel-header">
+    <h2>Debug</h2>
+    <button class="panel-close" onclick="togglePanel('debugPanel')">Close</button>
+  </div>
+  <div id="debugRows"></div>
+  <div class="dbg-risk-note">
+    ⚠ STORAGE RISK: Browser storage can be cleared by the user (Settings → Site
+    Data → Clear) or by Chrome's internal storage cleanup. Export important
+    recordings immediately after recording. Do not rely on browser storage as
+    your only copy.
+  </div>
+</div>
+
+<!-- ══ Confirmation modal ══════════════════════════════════════════════════════ -->
+<div id="modal">
+  <div class="modal-box">
+    <h3 id="modalTitle">Confirm</h3>
+    <p id="modalMsg"></p>
+    <div class="modal-btns">
+      <button class="modal-btn cancel" onclick="closeModal()">Cancel</button>
+      <button class="modal-btn confirm" id="modalConfirm">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════════════════════
+// CONSTANTS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const APP_VERSION = '3.0.0';
+
+// MediaRecorder chunk interval in milliseconds.
+// 5 seconds = data is flushed to the chunks array every 5s.
+// Smaller = more granular progress updates; larger = slightly more efficient.
+const CHUNK_MS = 5000;
+
+// Target audio bitrate. 64 kbps ≈ 30 MB/hour for mono WebM/Opus.
+const AUDIO_BPS = 64000;
+
+// Subfolder name within OPFS root where recordings are stored.
+const FOLDER_NAME = 'recordings';
+
+// Preferred MIME types in priority order.
+// Chrome on Android supports all three; opus is preferred.
+const MIME_CANDIDATES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+];
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// STATE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+let phase         = 'init';      // 'init' | 'idle' | 'recording' | 'busy'
+let mediaRecorder = null;
+let micStream     = null;
+let wakeLock      = null;
+let chunks        = [];          // Blob[] of recorded audio chunks
+let chunkCount    = 0;
+let approxBytes   = 0;
+let startTime     = 0;
+let timerInterval = null;
+let currentMeta   = null;        // metadata object for the current recording
+let selectedMime  = '';
+let storageMethod = 'opfs';      // 'opfs' | 'idb'
+let deferredInstallPrompt = null;
+let swOfflineReady = false;      // true once SW reports it is active
+
+// Debug state object. Updated throughout the app lifecycle.
+// Rendered in the Debug panel. Not shown to users except via that panel.
+const dbg = {
+  appVersion       : APP_VERSION,
+  browser          : '',
+  online           : navigator.onLine ? 'online' : 'offline',
+  swStatus         : 'not registered',
+  swCacheVersion   : '—',
+  offlineReady     : 'no',
+  storageMethod    : '…',
+  micPermission    : 'unknown',
+  recordingState   : 'inactive',
+  phase            : 'init',
+  mimeType         : '—',
+  chunkCount       : 0,
+  durationSec      : 0,
+  approxSizeKB     : 0,
+  wakeLock         : 'off',
+  lastError        : '—',
+};
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DOM REFERENCES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const $status    = document.getElementById('status');
+const $timer     = document.getElementById('timer');
+const $recBtn    = document.getElementById('recBtn');
+const $recLabel  = document.getElementById('recLabel');
+const $listCount = document.getElementById('listCount');
+const $warn      = document.getElementById('warnBanner');
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function setStatus(msg, cls='') {
+  $status.textContent = msg;
+  $status.className   = cls;
+}
+
+function setWarn(msg) {
+  if (msg) { $warn.textContent = msg; $warn.classList.add('show'); }
+  else      { $warn.textContent = ''; $warn.classList.remove('show'); }
+}
+
+function setErr(msg) {
+  dbg.lastError = msg;
+  setStatus(msg, 'error');
+  console.error('[Recorder]', msg);
+}
+
+function fmtDuration(ms) {
+  const s   = Math.floor(ms / 1000);
+  const h   = Math.floor(s / 3600);
+  const m   = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const p   = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+}
+
+function fmtBytes(b) {
+  if (b < 1024)    return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+}
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { day:'2-digit', month:'short', year:'numeric' })
+    + ' · ' + d.toLocaleTimeString(undefined, { hour:'2-digit', minute:'2-digit' });
+}
+
+function uid() { return Math.random().toString(36).slice(2, 8).toUpperCase(); }
+
+function dateTag(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function detectBrowser() {
+  const ua = navigator.userAgent;
+  const isChrome = /Chrome\//.test(ua) && !/Edg\//.test(ua) && !/OPR\//.test(ua);
+  return { ua, isChrome };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// WARNINGS
+// Visible banner for conditions that need user attention.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function evaluateWarnings(micState) {
+  const { isChrome } = detectBrowser();
+
+  if (!isChrome) {
+    setWarn('⚠ This app is designed for Chrome only. Other browsers may not work correctly.');
+    return;
+  }
+  if (micState === 'denied') {
+    setWarn('⚠ Microphone access is blocked. Open Chrome settings → Site settings → Microphone, allow this site, then reload.');
+    return;
+  }
+  if (storageMethod === 'none') {
+    setWarn('⚠ Browser storage is unavailable. Recordings cannot be saved. Try Chrome on Android/tablet.');
+    return;
+  }
+  if (!swOfflineReady) {
+    setWarn('⚠ App is not yet offline-ready. Connect to the internet and reload once to enable offline use.');
+    return;
+  }
+  // All clear
+  setWarn(null);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PANELS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function togglePanel(id) {
+  const el = document.getElementById(id);
+  const opening = !el.classList.contains('open');
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('open'));
+  if (opening) {
+    el.classList.add('open');
+    if (id === 'listPanel')  renderRecList();
+    if (id === 'debugPanel') renderDebug();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// MODAL
+// ═══════════════════════════════════════════════════════════════════════════════
+
+let _modalResolve = null;
+function showModal(title, msg) {
+  return new Promise(resolve => {
+    _modalResolve = resolve;
+    document.getElementById('modalTitle').textContent = title;
+    document.getElementById('modalMsg').textContent   = msg;
+    document.getElementById('modalConfirm').onclick   = () => { closeModal(); resolve(true); };
+    document.getElementById('modal').classList.add('open');
+  });
+}
+function closeModal() {
+  document.getElementById('modal').classList.remove('open');
+  if (_modalResolve) { _modalResolve(false); _modalResolve = null; }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INSTALL BANNER
+// ═══════════════════════════════════════════════════════════════════════════════
+
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  document.getElementById('installBanner').classList.add('show');
+});
+
+function triggerInstall() {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  deferredInstallPrompt.userChoice.then(() => {
+    deferredInstallPrompt = null;
+    document.getElementById('installBanner').classList.remove('show');
+  });
+}
+
+function dismissInstallBanner() {
+  document.getElementById('installBanner').classList.remove('show');
+}
+
+window.addEventListener('appinstalled', () => {
+  document.getElementById('installBanner').classList.remove('show');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// STORAGE — OPFS primary, IndexedDB fallback
+//
+// All audio data is stored LOCAL to the device. Nothing is transmitted.
+// OPFS is preferred: it uses a hidden browser-managed folder, has no quota
+// dialogs, and survives reload. Falls back to IndexedDB if OPFS unavailable.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// ── OPFS ──────────────────────────────────────────────────────────────────────
+
+async function opfsGetFolder() {
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle(FOLDER_NAME, { create: true });
+}
+
+async function opfsSave(filename, blob) {
+  const dir      = await opfsGetFolder();
+  const handle   = await dir.getFileHandle(filename, { create: true });
+  const writable = await handle.createWritable();
+  await writable.write(blob);
+  await writable.close();
+}
+
+async function opfsList() {
+  try {
+    const dir = await opfsGetFolder();
+    const out = [];
+    for await (const [name] of dir.entries()) {
+      if (name.endsWith('.webm')) out.push(name);
+    }
+    return out.sort().reverse();
+  } catch { return []; }
+}
+
+async function opfsRead(filename) {
+  const dir    = await opfsGetFolder();
+  const handle = await dir.getFileHandle(filename);
+  return handle.getFile();
+}
+
+async function opfsReadMeta(filename) {
+  try {
+    const dir    = await opfsGetFolder();
+    const handle = await dir.getFileHandle(filename);
+    const file   = await handle.getFile();
+    return JSON.parse(await file.text());
+  } catch { return null; }
+}
+
+async function opfsDelete(filename) {
+  const dir = await opfsGetFolder();
+  await dir.removeEntry(filename);
+}
+
+// ── IndexedDB fallback ────────────────────────────────────────────────────────
+
+const IDB_NAME  = 'audio-recorder-v2';
+const IDB_STORE = 'recordings';
+let _idb = null;
+
+function idbOpen() {
+  if (_idb) return Promise.resolve(_idb);
+  return new Promise((res, rej) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore(IDB_STORE);
+    req.onsuccess = e => { _idb = e.target.result; res(_idb); };
+    req.onerror   = e => rej(e.target.error);
+  });
+}
+
+function idbTx(mode) {
+  return _idb.transaction(IDB_STORE, mode).objectStore(IDB_STORE);
+}
+
+async function idbPut(key, val) {
+  await idbOpen();
+  return new Promise((res, rej) => {
+    const req = idbTx('readwrite').put(val, key);
+    req.onsuccess = () => res();
+    req.onerror   = e => rej(e.target.error);
+  });
+}
+
+async function idbGet(key) {
+  await idbOpen();
+  return new Promise((res, rej) => {
+    const req = idbTx('readonly').get(key);
+    req.onsuccess = e => res(e.target.result);
+    req.onerror   = e => rej(e.target.error);
+  });
+}
+
+async function idbKeys() {
+  await idbOpen();
+  return new Promise((res, rej) => {
+    const req = idbTx('readonly').getAllKeys();
+    req.onsuccess = e => res(
+      e.target.result
+        .filter(k => typeof k === 'string' && k.endsWith('.webm'))
+        .sort().reverse()
+    );
+    req.onerror = e => rej(e.target.error);
+  });
+}
+
+async function idbDel(key) {
+  await idbOpen();
+  return new Promise((res, rej) => {
+    const req = idbTx('readwrite').delete(key);
+    req.onsuccess = () => res();
+    req.onerror   = e => rej(e.target.error);
+  });
+}
+
+// ── Unified storage API ────────────────────────────────────────────────────────
+
+async function detectStorage() {
+  // Try OPFS first
+  if ('storage' in navigator && 'getDirectory' in navigator.storage) {
+    try {
+      await navigator.storage.getDirectory();
+      storageMethod = 'opfs';
+      return;
+    } catch (e) {
+      console.warn('[Storage] OPFS failed, falling back to IndexedDB:', e);
+    }
+  }
+  // Try IndexedDB
+  try {
+    await idbOpen();
+    storageMethod = 'idb';
+    return;
+  } catch (e) {
+    console.warn('[Storage] IndexedDB also failed:', e);
+  }
+  // Neither available
+  storageMethod = 'none';
+}
+
+async function saveRecording(audioBlob, meta) {
+  if (storageMethod === 'none') throw new Error('No storage available');
+  const jsonBlob = new Blob([JSON.stringify(meta, null, 2)], { type: 'application/json' });
+  const jsonName = meta.fileName.replace('.webm', '.json');
+  if (storageMethod === 'opfs') {
+    await opfsSave(meta.fileName, audioBlob);
+    await opfsSave(jsonName, jsonBlob);
+  } else {
+    await idbPut(meta.fileName, { blob: audioBlob, meta });
+    await idbPut(jsonName, meta);
+  }
+}
+
+async function listRecordings() {
+  if (storageMethod === 'none') return [];
+  return storageMethod === 'opfs' ? opfsList() : idbKeys();
+}
+
+async function readRecordingBlob(filename) {
+  if (storageMethod === 'opfs') return opfsRead(filename);
+  const rec = await idbGet(filename);
+  return rec?.blob ?? null;
+}
+
+async function readRecordingMeta(filename) {
+  const jsonName = filename.replace('.webm', '.json');
+  if (storageMethod === 'opfs') return opfsReadMeta(jsonName);
+  return idbGet(jsonName);
+}
+
+async function deleteRecording(filename) {
+  const jsonName = filename.replace('.webm', '.json');
+  if (storageMethod === 'opfs') {
+    try { await opfsDelete(filename); } catch {}
+    try { await opfsDelete(jsonName); } catch {}
+  } else {
+    try { await idbDel(filename); } catch {}
+    try { await idbDel(jsonName); } catch {}
+  }
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a   = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Revoke after a delay to ensure the download starts
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// RECORDING
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function pickMime() {
+  for (const m of MIME_CANDIDATES) {
+    if (MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+
+async function startRecording() {
+  if (storageMethod === 'none') {
+    setErr('No storage available — cannot record.');
+    return;
+  }
+
+  setPhase('busy');
+  setStatus('Requesting microphone…');
+
+  // ── Acquire microphone ──────────────────────────────────────────────────────
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,  // raw audio, no processing
+        noiseSuppression: false,
+        autoGainControl:  false,
+        channelCount:     1,      // mono: halves file size vs stereo
+      }
+    });
+    dbg.micPermission = 'granted';
+  } catch (e) {
+    dbg.micPermission = 'denied';
+    const msg = e.name === 'NotAllowedError'
+      ? 'Microphone permission denied. Allow in Chrome → Settings → Site settings → Microphone, then reload.'
+      : e.name === 'NotFoundError'
+      ? 'No microphone found. Connect a microphone and reload.'
+      : 'Microphone error: ' + e.message;
+    setErr(msg);
+    setWarn('⚠ ' + msg);
+    setPhase('idle');
+    return;
+  }
+
+  // ── Probe MIME type again (may change after permission is granted) ─────────
+  selectedMime = pickMime();
+  dbg.mimeType = selectedMime || 'browser default';
+
+  // ── Build metadata for this session ────────────────────────────────────────
+  const sessionId   = 'SES_' + uid();
+  const recordingId = 'REC_' + uid();
+  const now         = new Date();
+  const fileName    = `audio_session_${sessionId}_${dateTag(now)}.webm`;
+
+  chunks      = [];
+  chunkCount  = 0;
+  approxBytes = 0;
+  startTime   = Date.now();
+
+  currentMeta = {
+    appVersion               : APP_VERSION,
+    sessionId, recordingId, fileName,
+    startedAt                : now.toISOString(),
+    endedAt                  : null,
+    durationMs               : 0,
+    mimeType                 : selectedMime,
+    approximateFileSizeBytes : 0,
+    audioBitsPerSecond       : AUDIO_BPS,
+    sampleRate               : null,
+    channelCount             : null,
+    chunkCount               : 0,
+    chunkIntervalMs          : CHUNK_MS,
+    storageMethod,
+    browser                  : navigator.userAgent,
+    platform                 : navigator.platform,
+    deviceMemoryGB           : navigator.deviceMemory ?? null,
+    screenWidth              : screen.width,
+    screenHeight             : screen.height,
+    permissionStatus         : 'granted',
+    mediaRecorderErrors      : [],
+    // Privacy note embedded in metadata file for clarity
+    privacyNote              : 'Audio is stored locally on device only. Never uploaded.',
+  };
+
+  // Capture actual track settings after permission granted
+  const track = micStream.getAudioTracks()[0];
+  if (track) {
+    const s = track.getSettings();
+    currentMeta.sampleRate   = s.sampleRate   ?? null;
+    currentMeta.channelCount = s.channelCount ?? null;
+  }
+
+  // ── Start MediaRecorder ────────────────────────────────────────────────────
+  // Try with preferred MIME + bitrate; fall back to browser defaults if rejected.
+  let mrOpts = { mimeType: selectedMime, audioBitsPerSecond: AUDIO_BPS };
+  try {
+    mediaRecorder = new MediaRecorder(micStream, mrOpts);
+  } catch (_) {
+    // Some browser/codec combinations reject the options object entirely
+    mediaRecorder = new MediaRecorder(micStream);
+    currentMeta.mimeType = mediaRecorder.mimeType;
+    dbg.mimeType = mediaRecorder.mimeType || 'browser default';
+  }
+
+  mediaRecorder.ondataavailable = e => {
+    if (e.data && e.data.size > 0) {
+      chunks.push(e.data);
+      chunkCount++;
+      approxBytes += e.data.size;
+      currentMeta.chunkCount               = chunkCount;
+      currentMeta.approximateFileSizeBytes = approxBytes;
+      dbg.chunkCount   = chunkCount;
+      dbg.approxSizeKB = Math.floor(approxBytes / 1024);
+    }
+  };
+
+  mediaRecorder.onerror = e => {
+    const msg = e.error?.message ?? 'Unknown MediaRecorder error';
+    currentMeta?.mediaRecorderErrors?.push(msg);
+    dbg.lastError    = msg;
+    dbg.recordingState = 'error';
+    console.error('[MediaRecorder]', msg);
+    // Don't crash — attempt to stop and save what we have
+    stopRecording();
+  };
+
+  // onstop triggers finishRecording which saves the file
+  mediaRecorder.onstop = () => finishRecording();
+
+  // Start collecting chunks every CHUNK_MS milliseconds
+  mediaRecorder.start(CHUNK_MS);
+  dbg.recordingState = 'recording';
+
+  // ── Wake lock — keeps screen on so recording is not interrupted ─────────────
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      dbg.wakeLock = 'active';
+      // Re-acquire if the page becomes visible again (tab switch / screen dim)
+      document.addEventListener('visibilitychange', reacquireWakeLock);
+    }
+  } catch { dbg.wakeLock = 'denied'; }
+
+  // ── Timer: updates display + debug every 500ms ────────────────────────────
+  timerInterval = setInterval(() => {
+    const ms = Date.now() - startTime;
+    $timer.textContent = fmtDuration(ms);
+    dbg.durationSec    = Math.floor(ms / 1000);
+    dbg.approxSizeKB   = Math.floor(approxBytes / 1024);
+    dbg.recordingState = mediaRecorder?.state ?? 'unknown';
+    dbg.chunkCount     = chunkCount;
+    dbg.phase          = phase;
+    if (document.getElementById('debugPanel').classList.contains('open')) renderDebug();
+  }, 500);
+
+  setPhase('recording');
+  setStatus('Recording', 'rec');
+  setWarn(null); // clear any pre-recording warnings while recording
+}
+
+async function reacquireWakeLock() {
+  if (phase === 'recording' && document.visibilityState === 'visible') {
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      dbg.wakeLock = 'active';
+    } catch {}
+  }
+}
+
+function stopRecording() {
+  if (!mediaRecorder || mediaRecorder.state === 'inactive') return;
+  setPhase('busy');
+  setStatus('Finishing…');
+  clearInterval(timerInterval);
+  document.removeEventListener('visibilitychange', reacquireWakeLock);
+  mediaRecorder.stop();
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  if (wakeLock)  { wakeLock.release().catch(() => {}); wakeLock = null; dbg.wakeLock = 'off'; }
+  dbg.recordingState = 'stopping';
+}
+
+async function finishRecording() {
+  setPhase('busy');
+  setStatus('Saving…');
+
+  const durationMs = Date.now() - startTime;
+  const mimeType   = mediaRecorder?.mimeType || currentMeta?.mimeType || 'audio/webm';
+  const blob       = new Blob(chunks, { type: mimeType });
+  chunks = []; // free memory
+
+  currentMeta.endedAt                  = new Date().toISOString();
+  currentMeta.durationMs               = durationMs;
+  currentMeta.approximateFileSizeBytes = blob.size;
+  currentMeta.mimeType                 = mimeType;
+
+  try {
+    await saveRecording(blob, currentMeta);
+    const files = await listRecordings();
+    $listCount.textContent = files.length > 0 ? files.length : '';
+    setStatus(`Saved · ${fmtDuration(durationMs)} · ${fmtBytes(blob.size)}`, 'ok');
+  } catch (e) {
+    setErr('Save failed: ' + e.message);
+  }
+
+  $timer.textContent = '--:--';
+  $timer.classList.remove('active');
+  currentMeta = null;
+  dbg.recordingState = 'inactive';
+  dbg.chunkCount     = 0;
+  dbg.approxSizeKB   = 0;
+  dbg.durationSec    = 0;
+  setPhase('idle');
+  // Restore warnings if any (e.g. offline-ready was not set)
+  evaluateWarnings(dbg.micPermission);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PHASE MANAGEMENT
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function setPhase(p) {
+  phase      = p;
+  dbg.phase  = p;
+  $recBtn.disabled  = (p !== 'idle' && p !== 'recording');
+  $recBtn.className = p === 'recording' ? 'recording' : p === 'busy' ? 'busy' : '';
+  $recLabel.textContent = p === 'recording' ? 'Stop' : p === 'busy' ? '…' : 'Record';
+  $timer.classList.toggle('active', p === 'recording');
+}
+
+async function handleRecBtn() {
+  if (phase === 'recording') { stopRecording(); return; }
+  if (phase !== 'idle') return;
+  await startRecording();
+}
+
+// ── Unload guard: warn if user tries to leave while recording ─────────────────
+window.addEventListener('beforeunload', e => {
+  if (phase === 'recording' || phase === 'busy') {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// ── Online/offline tracking ───────────────────────────────────────────────────
+window.addEventListener('online',  () => { dbg.online = 'online';  });
+window.addEventListener('offline', () => { dbg.online = 'offline'; });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// RECORDINGS LIST UI
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function renderRecList() {
+  const $list = document.getElementById('recList');
+  $list.innerHTML = '<div class="empty-state">Loading…</div>';
+
+  let files = [];
+  try { files = await listRecordings(); } catch {}
+
+  if (!files.length) {
+    $list.innerHTML = '<div class="empty-state">No recordings yet.</div>';
+    return;
+  }
+
+  // Load all metadata in parallel
+  const metas = await Promise.all(files.map(f => readRecordingMeta(f).catch(() => null)));
+
+  $list.innerHTML = '';
+  files.forEach((fname, i) => {
+    const meta     = metas[i];
+    const duration = meta?.durationMs               ? fmtDuration(meta.durationMs)              : '—';
+    const size     = meta?.approximateFileSizeBytes  ? fmtBytes(meta.approximateFileSizeBytes)   : '—';
+    const date     = fmtDate(meta?.startedAt);
+
+    const div = document.createElement('div');
+    div.className = 'rec-item';
+    // Use escaped filename to avoid XSS in onclick attr
+    const safeName = fname.replace(/'/g, "\\'");
+    div.innerHTML = `
+      <div class="rec-item-name">${fname}</div>
+      <div class="rec-item-meta">${date} &nbsp;·&nbsp; ${duration} &nbsp;·&nbsp; ${size}</div>
+      <div class="rec-item-actions">
+        <button class="item-btn" onclick="exportRec('${safeName}')">Export</button>
+        <button class="item-btn danger" onclick="deleteRec('${safeName}')">Delete</button>
+      </div>
+    `;
+    $list.appendChild(div);
+  });
+}
+
+async function exportRec(filename) {
+  try {
+    const blob = await readRecordingBlob(filename);
+    if (!blob) { alert('File not found in storage.'); return; }
+    downloadBlob(blob, filename);
+  } catch (e) { alert('Export failed: ' + e.message); }
+}
+
+async function deleteRec(filename) {
+  const confirmed = await showModal(
+    'Delete recording?',
+    `"${filename}" will be permanently removed from this device. This cannot be undone.`
+  );
+  if (!confirmed) return;
+  try {
+    await deleteRecording(filename);
+    const files = await listRecordings();
+    $listCount.textContent = files.length > 0 ? files.length : '';
+    renderRecList();
+  } catch (e) { alert('Delete failed: ' + e.message); }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DEBUG PANEL
+// Renders all system state. Re-renders while recording is active.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function renderDebug() {
+  function row(k, v, cls='') {
+    return `<div class="dbg-row"><span class="dbg-k">${k}</span><span class="dbg-v ${cls}">${v}</span></div>`;
+  }
+
+  const swOk   = dbg.swStatus.startsWith('active');
+  const micOk  = dbg.micPermission === 'granted';
+  const recOn  = dbg.recordingState === 'recording';
+  const stgOk  = dbg.storageMethod !== 'none' && dbg.storageMethod !== '…';
+
+  const html = `
+    <div class="dbg-section-head">System</div>
+    ${row('App version',   dbg.appVersion, '')}
+    ${row('Browser',       detectBrowser().isChrome ? 'Chrome ✓' : 'Not Chrome ⚠', detectBrowser().isChrome ? 'ok' : 'hi')}
+    ${row('Online/offline',dbg.online, dbg.online === 'online' ? 'ok' : 'warn')}
+
+    <div class="dbg-section-head">Service Worker</div>
+    ${row('SW status',     dbg.swStatus,       swOk  ? 'ok' : 'warn')}
+    ${row('Cache version', dbg.swCacheVersion, '')}
+    ${row('Offline ready', dbg.offlineReady,   dbg.offlineReady === 'yes' ? 'ok' : 'warn')}
+
+    <div class="dbg-section-head">Storage</div>
+    ${row('Storage method',dbg.storageMethod === 'opfs' ? 'OPFS ✓' : dbg.storageMethod === 'idb' ? 'IndexedDB' : 'NONE ⚠', stgOk ? 'ok' : 'hi')}
+
+    <div class="dbg-section-head">Microphone</div>
+    ${row('Mic permission',dbg.micPermission, micOk ? 'ok' : dbg.micPermission === 'denied' ? 'hi' : 'warn')}
+
+    <div class="dbg-section-head">Recording</div>
+    ${row('Recorder state',dbg.recordingState, recOn ? 'ok' : '')}
+    ${row('Phase',         dbg.phase, '')}
+    ${row('MIME type',     dbg.mimeType, '')}
+    ${row('Chunk count',   dbg.chunkCount, '')}
+    ${row('Duration',      dbg.durationSec + ' s', '')}
+    ${row('Approx size',   dbg.approxSizeKB + ' KB', '')}
+    ${row('Wake lock',     dbg.wakeLock, dbg.wakeLock === 'active' ? 'ok' : '')}
+
+    <div class="dbg-section-head">Errors</div>
+    ${row('Last error',    dbg.lastError || '—', dbg.lastError && dbg.lastError !== '—' ? 'hi' : '')}
+  `;
+
+  document.getElementById('debugRows').innerHTML = html;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SERVICE WORKER REGISTRATION
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function registerSW() {
+  if (!('serviceWorker' in navigator)) {
+    dbg.swStatus     = 'not supported';
+    dbg.offlineReady = 'no (unsupported)';
+    return;
+  }
+
+  try {
+    const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+
+    // Watch for updates
+    reg.addEventListener('updatefound', () => {
+      dbg.swStatus = 'updating…';
+    });
+
+    // Determine current state
+    const updateStatus = () => {
+      if (reg.active) {
+        dbg.swStatus     = 'active (offline ready)';
+        dbg.offlineReady = 'yes';
+        swOfflineReady   = true;
+      } else if (reg.installing) {
+        dbg.swStatus = 'installing…';
+      } else if (reg.waiting) {
+        dbg.swStatus = 'waiting (reload to activate)';
+      } else {
+        dbg.swStatus = 'registered';
+      }
+    };
+
+    updateStatus();
+
+    // Re-check once the installing worker becomes active
+    if (reg.installing) {
+      reg.installing.addEventListener('statechange', function () {
+        if (this.state === 'activated') {
+          dbg.swStatus     = 'active (offline ready)';
+          dbg.offlineReady = 'yes';
+          swOfflineReady   = true;
+          evaluateWarnings(dbg.micPermission);
+        }
+      });
+    }
+
+    // Ask the SW for its cache version string
+    if (navigator.serviceWorker.controller) {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = e => {
+        if (e.data?.version) dbg.swCacheVersion = e.data.version;
+      };
+      navigator.serviceWorker.controller.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
+    }
+
+  } catch (e) {
+    dbg.swStatus     = 'error: ' + e.message;
+    dbg.offlineReady = 'no (error)';
+    console.error('[SW] Registration failed:', e);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INIT
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function init() {
+  // ── 1. Detect browser ──────────────────────────────────────────────────────
+  const { ua, isChrome } = detectBrowser();
+  dbg.browser = ua.slice(0, 80); // truncate for display
+
+  // ── 2. Register service worker (non-blocking, runs in background) ──────────
+  registerSW();
+
+  // ── 3. Detect storage backend ──────────────────────────────────────────────
+  await detectStorage();
+  dbg.storageMethod = storageMethod;
+  document.getElementById('storageInfo').textContent =
+    storageMethod === 'opfs' ? 'Local · Origin Private File System'
+    : storageMethod === 'idb' ? 'Local · IndexedDB'
+    : 'Storage unavailable — recordings will not be saved';
+
+  // ── 4. Probe MIME type support ─────────────────────────────────────────────
+  selectedMime = pickMime();
+  dbg.mimeType = selectedMime || 'browser default';
+
+  // ── 5. Update recording count badge ───────────────────────────────────────
+  try {
+    const files = await listRecordings();
+    $listCount.textContent = files.length > 0 ? files.length : '';
+  } catch {}
+
+  // ── 6. Probe microphone permission (best-effort) ───────────────────────────
+  // The Permissions API may not be available on all browsers.
+  // We probe here only to show early warnings; the actual permission request
+  // happens when the user taps Record.
+  let micState = 'unknown';
+  try {
+    const perm = await navigator.permissions.query({ name: 'microphone' });
+    micState            = perm.state;
+    dbg.micPermission   = perm.state;
+
+    // Listen for permission changes (e.g. user revokes in settings)
+    perm.onchange = () => {
+      dbg.micPermission = perm.state;
+      evaluateWarnings(perm.state);
+      if (perm.state === 'denied' && phase === 'idle') {
+        setStatus('Microphone blocked — see Debug for instructions.', 'error');
+      } else if (perm.state === 'granted' && phase === 'idle') {
+        setStatus('Ready', 'ok');
+      }
+    };
+  } catch {
+    // Permissions API not available — we'll find out when the user taps Record
+    dbg.micPermission = 'unknown (will prompt on record)';
+    micState = 'unknown';
+  }
+
+  // ── 7. Set initial status ──────────────────────────────────────────────────
+  if (micState === 'denied') {
+    setStatus('Microphone blocked — see Debug for instructions.', 'error');
+  } else {
+    setStatus('Ready', 'ok');
+  }
+
+  // ── 8. Evaluate and show any warnings ─────────────────────────────────────
+  evaluateWarnings(micState);
+
+  // ── 9. Enable the record button ───────────────────────────────────────────
+  setPhase('idle');
+}
+
+init();
+</script>
+</body>
+</html>
